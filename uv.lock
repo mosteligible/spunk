@@ -1,0 +1,23 @@
+version = 1
+revision = 3
+requires-python = ">=3.14"
+
+[[package]]
+name = "splunk-sdk"
+version = "3.0.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/4d/5e/a9419bdb4002ed22da4435a18152abf82814b38593a748c54f9d0a64fa3b/splunk_sdk-3.0.0.tar.gz", hash = "sha256:9e2c0be4ada75c6cb536c3add636fe634d31b670c141f2a59dcf8d623753e192", size = 147304, upload-time = "2026-05-12T13:57:10.293Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/ab/4c/c04948c89dfadfddcd17a0be6540d21993d152166ed01645fde20af58e22/splunk_sdk-3.0.0-py3-none-any.whl", hash = "sha256:e70c08f7370c3ff38a41ea0c014fc1fff360818718d76e7eb2b75e42c6189cf4", size = 175946, upload-time = "2026-05-12T13:57:08.442Z" },
+]
+
+[[package]]
+name = "spunk"
+version = "0.1.0"
+source = { virtual = "." }
+dependencies = [
+    { name = "splunk-sdk" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "splunk-sdk", specifier = ">=3.0.0" }]

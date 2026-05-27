@@ -1,0 +1,9 @@
+[project]
+name = "spunk"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+    "splunk-sdk>=3.0.0",
+]
