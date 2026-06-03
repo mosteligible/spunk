@@ -1,11 +1,14 @@
 [project]
 name = "spunk"
 version = "0.1.0"
-description = "Add your description here"
+description = "Splunk-powered incident-to-PR self-healing agent."
 readme = "README.md"
 requires-python = ">=3.14"
+license = "MIT"
 dependencies = [
+    "fastapi>=0.136.3",
     "pydantic>=2.7.0",
     "pydantic-settings>=2.7.0",
     "splunk-sdk>=3.0.0",
+    "uvicorn>=0.48.0",
 ]
