@@ -62,6 +62,7 @@ def build_proposal(
     *,
     target_file_path: str | None = "src/app.py",
     file_changes: list[SourceFileChange] | None = None,
+    correlation_id: str | None = "incident123",
 ) -> RemediationProposal:
     return RemediationProposal(
         title="Investigate checkout alert",
@@ -72,6 +73,7 @@ def build_proposal(
         ),
         evidence=[{"message": "failure", "file_path": target_file_path}],
         ai_summary="AI says the failing handler needs review.",
+        correlation_id=correlation_id,
         target_file_path=target_file_path,
         target_file=SourceFileContext(
             path=target_file_path or "unknown",
@@ -218,9 +220,19 @@ class GitHubSourceControlClientTest(unittest.TestCase):
             _client: FakeGitHubSourceControlClient,
             method: str,
             path: str,
-            _query: dict[str, str] | None,
+            query: dict[str, str] | None,
             body: dict[str, Any] | None,
         ) -> dict[str, Any]:
+            if method == "GET" and path == "/repos/acme/widget/pulls":
+                self.assertEqual(
+                    query,
+                    {
+                        "state": "open",
+                        "head": "acme:self-healing/src-app.py-incident123",
+                        "per_page": "1",
+                    },
+                )
+                return []
             if method == "GET" and path == "/repos/acme/widget/git/ref/heads/main":
                 return {"object": {"sha": "base-commit-sha"}}
             if method == "POST" and path == "/repos/acme/widget/git/refs":
@@ -258,7 +270,106 @@ class GitHubSourceControlClientTest(unittest.TestCase):
         self.assertEqual(change_request.metadata["target_file_path"], "src/app.py")
         self.assertEqual(
             [call["method"] for call in client.calls],
-            ["GET", "POST", "PUT", "POST"],
+            ["GET", "GET", "POST", "PUT", "POST"],
+        )
+
+    def test_open_change_request_reuses_existing_open_pr_for_same_incident(
+        self,
+    ) -> None:
+        file_change = SourceFileChange(
+            path="src/app.py",
+            content="def handler():\n    return 'fixed'\n",
+            message="Fix checkout handler",
+            sha="existing-file-sha",
+        )
+        proposal = build_proposal(
+            correlation_id="dedupe123",
+            file_changes=[file_change],
+        )
+
+        def handler(
+            _client: FakeGitHubSourceControlClient,
+            method: str,
+            path: str,
+            query: dict[str, str] | None,
+            _body: dict[str, Any] | None,
+        ) -> list[dict[str, Any]]:
+            self.assertEqual(method, "GET")
+            self.assertEqual(path, "/repos/acme/widget/pulls")
+            self.assertEqual(
+                query,
+                {
+                    "state": "open",
+                    "head": "acme:self-healing/src-app.py-dedupe123",
+                    "per_page": "1",
+                },
+            )
+            return [
+                {
+                    "html_url": "https://github.com/acme/widget/pull/7",
+                    "number": 7,
+                }
+            ]
+
+        client = FakeGitHubSourceControlClient(handler)
+        change_request = client.open_change_request(proposal)
+
+        self.assertEqual(change_request.status, "existing_open")
+        self.assertEqual(change_request.url, "https://github.com/acme/widget/pull/7")
+        self.assertEqual(change_request.branch, "self-healing/src-app.py-dedupe123")
+        self.assertEqual(change_request.files, [])
+        self.assertEqual(change_request.metadata["pull_request_number"], 7)
+        self.assertEqual(
+            change_request.metadata["idempotency"],
+            "matched_existing_open_pr",
+        )
+        self.assertEqual(len(client.calls), 1)
+
+    def test_open_change_request_continues_when_branch_already_exists(self) -> None:
+        file_change = SourceFileChange(
+            path="src/app.py",
+            content="def handler():\n    return 'fixed'\n",
+            message="Fix checkout handler",
+            sha="existing-file-sha",
+        )
+        proposal = build_proposal(file_changes=[file_change])
+
+        def handler(
+            _client: FakeGitHubSourceControlClient,
+            method: str,
+            path: str,
+            _query: dict[str, str] | None,
+            body: dict[str, Any] | None,
+        ) -> dict[str, Any] | list[dict[str, Any]]:
+            if method == "GET" and path == "/repos/acme/widget/pulls":
+                return []
+            if method == "GET" and path == "/repos/acme/widget/git/ref/heads/main":
+                return {"object": {"sha": "base-commit-sha"}}
+            if method == "POST" and path == "/repos/acme/widget/git/refs":
+                raise GitHubApiError(status_code=422, message="Reference already exists")
+            if method == "GET" and path == (
+                "/repos/acme/widget/git/ref/heads/self-healing/src-app.py-incident123"
+            ):
+                return {"object": {"sha": "existing-branch-sha"}}
+            if method == "PUT" and path == "/repos/acme/widget/contents/src/app.py":
+                return {"content": {"path": "src/app.py"}}
+            if method == "POST" and path == "/repos/acme/widget/pulls":
+                assert body is not None
+                self.assertEqual(body["head"], "self-healing/src-app.py-incident123")
+                return {
+                    "html_url": "https://github.com/acme/widget/pull/9",
+                    "number": 9,
+                }
+            self.fail(f"Unexpected GitHub request: {method} {path}")
+
+        client = FakeGitHubSourceControlClient(handler)
+        change_request = client.open_change_request(proposal)
+
+        self.assertEqual(change_request.status, "opened")
+        self.assertEqual(change_request.url, "https://github.com/acme/widget/pull/9")
+        self.assertEqual(
+            [call["method"] for call in client.calls],
+            ["GET", "GET", "POST", "GET", "PUT", "POST"],
         )
 
     def test_open_change_request_creates_investigation_note_when_no_patch_exists(
@@ -275,6 +386,16 @@ class GitHubSourceControlClientTest(unittest.TestCase):
             body: dict[str, Any] | None,
         ) -> dict[str, Any]:
             nonlocal pushed_content
+            if method == "GET" and path == "/repos/acme/widget/pulls":
+                self.assertEqual(
+                    query,
+                    {
+                        "state": "open",
+                        "head": "acme:self-healing/src-app.py-incident123",
+                        "per_page": "1",
+                    },
+                )
+                return []
             if method == "GET" and path == "/repos/acme/widget/git/ref/heads/main":
                 return {"object": {"sha": "base-commit-sha"}}
             if method == "POST" and path == "/repos/acme/widget/git/refs":

@@ -162,13 +162,28 @@ class GitHubSourceControlClient:
             )
 
         base_branch = self.resolve_base_branch()
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S%f")
-        branch_name = self.build_branch_name(target_file_path, timestamp)
+        change_suffix = proposal.correlation_id or datetime.now(timezone.utc).strftime(
+            "%Y%m%d%H%M%S%f"
+        )
+        branch_name = self.build_branch_name(target_file_path, change_suffix)
+        existing_pull_request = self.get_open_pull_request(branch_name)
+        if existing_pull_request is not None:
+            return self.build_change_request_from_pull_request(
+                proposal=proposal,
+                pull_request=existing_pull_request,
+                branch_name=branch_name,
+                base_branch=base_branch,
+                target_file_path=target_file_path,
+                files=[],
+                status="existing_open",
+                metadata={"idempotency": "matched_existing_open_pr"},
+            )
+
         self.create_branch(branch_name, base_branch=base_branch)
 
         changes = list(proposal.file_changes)
         if not changes:
-            changes = [self.build_investigation_file_change(proposal, timestamp)]
+            changes = [self.build_investigation_file_change(proposal, change_suffix)]
 
         pushed_files: list[str] = []
         for change in changes:
@@ -179,43 +194,87 @@ class GitHubSourceControlClient:
             else:
                 pushed_files.append(change.path)
 
-        pull_request = self.create_pull_request(
-            branch_name,
-            title=proposal.title,
-            body=proposal.body,
+        try:
+            pull_request = self.create_pull_request(
+                branch_name,
+                title=proposal.title,
+                body=proposal.body,
+                base_branch=base_branch,
+            )
+        except GitHubApiError as exc:
+            if exc.status_code != 422:
+                raise
+            existing_pull_request = self.get_open_pull_request(branch_name)
+            if existing_pull_request is None:
+                raise
+            return self.build_change_request_from_pull_request(
+                proposal=proposal,
+                pull_request=existing_pull_request,
+                branch_name=branch_name,
+                base_branch=base_branch,
+                target_file_path=target_file_path,
+                files=pushed_files,
+                status="existing_open",
+                metadata={"idempotency": "matched_existing_open_pr_after_conflict"},
+            )
+
+        return self.build_change_request_from_pull_request(
+            proposal=proposal,
+            pull_request=pull_request,
+            branch_name=branch_name,
             base_branch=base_branch,
+            target_file_path=target_file_path,
+            files=pushed_files,
+            status="opened",
+            metadata={"idempotency": "created_new_pr"},
         )
+
+    def build_branch_name(self, target_file_path: str, change_suffix: str) -> str:
+        prefix = slugify_branch_component(self.settings.branch_prefix, max_length=40)
+        target_slug = slugify_branch_component(target_file_path, max_length=70)
+        return f"{prefix}/{target_slug}-{change_suffix}"
+
+    def build_change_request_from_pull_request(
+        self,
+        *,
+        proposal: RemediationProposal,
+        pull_request: dict[str, Any],
+        branch_name: str,
+        base_branch: str,
+        target_file_path: str,
+        files: list[str],
+        status: str,
+        metadata: dict[str, Any] | None = None,
+    ) -> SourceChangeRequest:
+        change_metadata = {
+            "base_branch": base_branch,
+            "repository": self.repository,
+            "target_file_path": target_file_path,
+            "pull_request_number": pull_request.get("number"),
+        }
+        if metadata:
+            change_metadata.update(metadata)
 
         return SourceChangeRequest(
             provider="github",
             title=proposal.title,
             body=proposal.body,
-            status="opened",
+            status=status,
             url=str(pull_request.get("html_url") or ""),
             branch=branch_name,
-            files=pushed_files,
-            metadata={
-                "base_branch": base_branch,
-                "repository": self.repository,
-                "target_file_path": target_file_path,
-                "pull_request_number": pull_request.get("number"),
-            },
+            files=files,
+            metadata=change_metadata,
         )
-
-    def build_branch_name(self, target_file_path: str, timestamp: str) -> str:
-        prefix = slugify_branch_component(self.settings.branch_prefix, max_length=40)
-        target_slug = slugify_branch_component(target_file_path, max_length=70)
-        return f"{prefix}/{target_slug}-{timestamp}"
 
     def build_investigation_file_change(
         self,
         proposal: RemediationProposal,
-        timestamp: str,
+        change_suffix: str,
     ) -> SourceFileChange:
         target_slug = slugify_branch_component(proposal.target_file_path, max_length=70)
         directory = normalize_repository_file_path(self.settings.investigation_dir)
         directory = directory or ".self-healing"
-        path = f"{directory}/{timestamp}-{target_slug}.md"
+        path = f"{directory}/{change_suffix}-{target_slug}.md"
 
         return SourceFileChange(
             path=path,
@@ -307,11 +366,19 @@ class GitHubSourceControlClient:
                 message="GitHub base ref response did not include a commit SHA.",
             )
 
-        self._request(
-            "POST",
-            f"/repos/{self.repository}/git/refs",
-            body={"ref": f"refs/heads/{branch_name}", "sha": base_sha},
-        )
+        try:
+            self._request(
+                "POST",
+                f"/repos/{self.repository}/git/refs",
+                body={"ref": f"refs/heads/{branch_name}", "sha": base_sha},
+            )
+        except GitHubApiError as exc:
+            if exc.status_code != 422:
+                raise
+            self._request(
+                "GET",
+                f"/repos/{self.repository}/git/ref/heads/{quote(branch_name, safe='/')}",
+            )
         return branch_name
 
     def push_file(self, branch_name: str, change: SourceFileChange) -> dict[str, Any]:
@@ -384,6 +451,25 @@ class GitHubSourceControlClient:
         if not isinstance(response, dict):
             return {}
         return response
+
+    def get_open_pull_request(self, branch_name: str) -> dict[str, Any] | None:
+        repository_owner = self.repository.split("/", 1)[0]
+        response = self._request(
+            "GET",
+            f"/repos/{self.repository}/pulls",
+            query={
+                "state": "open",
+                "head": f"{repository_owner}:{branch_name}",
+                "per_page": "1",
+            },
+        )
+        if not isinstance(response, list) or not response:
+            return None
+
+        pull_request = response[0]
+        if not isinstance(pull_request, dict):
+            return None
+        return pull_request
 
     def resolve_base_branch(self) -> str:
         if self._base_branch:

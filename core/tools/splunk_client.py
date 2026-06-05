@@ -83,7 +83,7 @@ class SplunkClient:
         rows, messages = parse_json_results(stream)
 
         return SearchResponse(
-            query=f"loadjob {sid}",
+            query=f"| loadjob {sid}",
             results=rows,
             messages=messages,
             sid=sid,

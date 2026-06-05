@@ -11,12 +11,17 @@ from core.models import (
     SourceChangeRequest,
     SourceFileContext,
 )
-from core.workflows.incident_to_change import IncidentToChangeWorkflow
+from core.workflows.incident_to_change import (
+    IncidentToChangeWorkflow,
+    build_incident_correlation_id,
+    execute_validation_search,
+)
 
 
 class FakeSplunk:
     def __init__(self) -> None:
         self.queries: list[str] = []
+        self.loaded_sids: list[str] = []
 
     def run_search(
         self,
@@ -27,6 +32,9 @@ class FakeSplunk:
         max_results: int | None = None,
     ) -> SearchResponse:
         self.queries.append(query)
+        if query == 'index=main service="checkout" error':
+            return SearchResponse(query=query, results=[])
+
         return SearchResponse(
             query=query,
             results=[
@@ -36,6 +44,25 @@ class FakeSplunk:
                     "message": "handler returned a 500",
                 }
             ],
+        )
+
+    def get_results_for_sid(
+        self,
+        sid: str,
+        *,
+        max_results: int | None = None,
+    ) -> SearchResponse:
+        self.loaded_sids.append(sid)
+        return SearchResponse(
+            query=f"| loadjob {sid}",
+            results=[
+                {
+                    "service": "checkout",
+                    "file_path": "src/app.py",
+                    "message": "handler returned a 500 from saved alert",
+                }
+            ],
+            sid=sid,
         )
 
 
@@ -159,12 +186,41 @@ class IncidentToChangeWorkflowTest(unittest.TestCase):
 
         self.assertEqual(result.change_request.status, "opened")
         self.assertEqual(result.change_request.files, ["src/app.py"])
+        self.assertEqual(result.validation.status, "passed")
         self.assertIsNotNone(source_control.proposal)
         assert source_control.proposal is not None
         self.assertEqual(len(source_control.proposal.file_changes), 1)
+        self.assertIsNotNone(source_control.proposal.correlation_id)
+        self.assertIn("## Validation Execution", source_control.proposal.body)
         self.assertIn("return 'fixed'", source_control.proposal.file_changes[0].content)
         self.assertIn("source_context", ai_toolkit.prompts[0] or "")
         self.assertIn("return 'broken'", ai_toolkit.prompts[0] or "")
+
+    def test_workflow_uses_sid_results_before_rebuilding_evidence_search(self) -> None:
+        splunk = FakeSplunk()
+        ai_toolkit = FakeAIToolkit(build_ai_response())
+        workflow = IncidentToChangeWorkflow(
+            splunk=splunk,
+            ai_toolkit=ai_toolkit,
+            source_control=FakeSourceControl(),
+            remediation_settings=RemediationSettings(min_confidence=0.7),
+        )
+
+        result = workflow.run(
+            IncidentPayload(
+                search_name="checkout-errors",
+                sid="scheduler__admin__search__RMD5",
+                result={
+                    "index": "main",
+                    "service": "checkout",
+                },
+            )
+        )
+
+        self.assertEqual(splunk.loaded_sids, ["scheduler__admin__search__RMD5"])
+        self.assertEqual(result.evidence_query, "| loadjob scheduler__admin__search__RMD5")
+        self.assertTrue(ai_toolkit.prompts)
+        self.assertNotIn('("error" OR "exception"', result.evidence_query)
 
     def test_workflow_falls_back_to_investigation_when_patch_is_unsafe(self) -> None:
         source_control = FakeSourceControl()
@@ -195,6 +251,51 @@ class IncidentToChangeWorkflowTest(unittest.TestCase):
             "below the configured threshold",
             source_control.proposal.safety_notes[0],
         )
+
+    def test_correlation_id_ignores_dynamic_alert_fields(self) -> None:
+        base_incident = IncidentPayload(
+            search_name="checkout-errors",
+            result={
+                "index": "main",
+                "service": "checkout",
+                "file_path": "src/app.py",
+                "_time": "2026-06-04T10:00:00Z",
+                "count": 17,
+            },
+        )
+        retry_incident = IncidentPayload(
+            search_name="checkout-errors",
+            result={
+                "index": "main",
+                "service": "checkout",
+                "file_path": "src/app.py",
+                "_time": "2026-06-04T10:01:00Z",
+                "count": 21,
+            },
+        )
+
+        self.assertEqual(
+            build_incident_correlation_id(
+                incident=base_incident,
+                target_file_path="src/app.py",
+            ),
+            build_incident_correlation_id(
+                incident=retry_incident,
+                target_file_path="src/app.py",
+            ),
+        )
+
+    def test_validation_search_blocks_mutating_spl(self) -> None:
+        splunk = FakeSplunk()
+
+        validation = execute_validation_search(
+            splunk=splunk,
+            validation_spl='index=main service="checkout" | outputlookup incidents.csv',
+        )
+
+        self.assertEqual(validation.status, "blocked")
+        self.assertIn("outputlookup", validation.error or "")
+        self.assertEqual(splunk.queries, [])
 
 
 if __name__ == "__main__":

@@ -95,6 +95,7 @@ class RemediationProposal:
     incident: IncidentPayload
     evidence: list[dict[str, Any]]
     ai_summary: str
+    correlation_id: str | None = None
     target_file_path: str | None = None
     target_file: SourceFileContext | None = None
     recent_changes: list[dict[str, str]] = field(default_factory=list)
@@ -116,6 +117,17 @@ class SourceChangeRequest:
 
 
 @dataclass(frozen=True)
+class ValidationResult:
+    status: str = "skipped"
+    query: str | None = None
+    result_count: int = 0
+    results: list[dict[str, Any]] = field(default_factory=list)
+    messages: list[str] = field(default_factory=list)
+    sid: str | None = None
+    error: str | None = None
+
+
+@dataclass(frozen=True)
 class WorkflowResult:
     incident: IncidentPayload
     evidence_query: str
@@ -124,3 +136,4 @@ class WorkflowResult:
     ai_summary: str
     proposal: RemediationProposal
     change_request: SourceChangeRequest
+    validation: ValidationResult = field(default_factory=ValidationResult)

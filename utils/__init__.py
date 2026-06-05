@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, is_dataclass
+import hashlib
 import json
 import re
 from typing import Any
@@ -22,6 +23,21 @@ FAILING_FILE_FIELD_NAMES = (
     "repo_path",
     "github_file",
     "module_path",
+)
+
+DISALLOWED_VALIDATION_SPL_COMMANDS = (
+    "collect",
+    "delete",
+    "dump",
+    "map",
+    "outputcsv",
+    "outputlookup",
+    "runshellscript",
+    "script",
+    "sendalert",
+    "sendemail",
+    "sendresults",
+    "tscollect",
 )
 
 
@@ -74,6 +90,32 @@ def parse_string_list(value: object) -> tuple[str, ...]:
         return tuple(str(item).strip() for item in value if str(item).strip())
 
     return (str(value).strip(),)
+
+
+def stable_identifier(value: object, *, max_length: int = 16) -> str:
+    serialized = json.dumps(
+        value,
+        default=str,
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()[:max_length]
+
+
+def find_disallowed_spl_command(
+    query: str,
+    *,
+    disallowed_commands: tuple[str, ...] = DISALLOWED_VALIDATION_SPL_COMMANDS,
+) -> str | None:
+    command_names = {command.lower() for command in disallowed_commands}
+    for segment in query.split("|"):
+        stripped = segment.strip()
+        if not stripped:
+            continue
+        command = stripped.split(maxsplit=1)[0].lower()
+        if command in command_names:
+            return command
+    return None
 
 
 def add_time_window_args(
@@ -215,6 +257,7 @@ __all__ = [
     "dataclass_to_dict",
     "extract_first_json_object",
     "find_failing_file_path",
+    "find_disallowed_spl_command",
     "normalize_github_repository",
     "normalize_repository_file_path",
     "normalize_search",
@@ -223,5 +266,6 @@ __all__ = [
     "slugify_branch_component",
     "splunk_search_value",
     "splunk_string",
+    "stable_identifier",
     "truncate_text",
 ]

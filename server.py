@@ -50,8 +50,17 @@ def receive_splunk_webhook(
             earliest_time=earliest,
             latest_time=latest,
         )
-        result_payload = dataclass_to_dict(workflow_result)
-        ai_analysis = workflow_result.proposal.ai_analysis
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=str(exc),
+        ) from exc
+
+    result_payload = dataclass_to_dict(workflow_result)
+    ai_analysis = workflow_result.proposal.ai_analysis
+    writeback_status = "submitted"
+    writeback_error = None
+    try:
         workflow.splunk.submit_event(
             json.dumps(
                 {
@@ -66,6 +75,11 @@ def receive_splunk_webhook(
                     "validation_spl": (
                         ai_analysis.validation_spl if ai_analysis is not None else None
                     ),
+                    "validation_status": workflow_result.validation.status,
+                    "validation_result_count": (
+                        workflow_result.validation.result_count
+                    ),
+                    "validation_error": workflow_result.validation.error,
                     "safety_notes": workflow_result.proposal.safety_notes,
                     "workflow": result_payload,
                 },
@@ -73,13 +87,12 @@ def receive_splunk_webhook(
             ),
         )
     except Exception as exc:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=str(exc),
-        ) from exc
+        writeback_status = "failed"
+        writeback_error = str(exc)
 
     return {
         "status": "processed",
-        "writeback": "submitted",
+        "writeback": writeback_status,
+        "writeback_error": writeback_error,
         "workflow": result_payload,
     }

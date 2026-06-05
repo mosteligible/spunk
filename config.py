@@ -5,6 +5,7 @@ from typing import Annotated, Any, Literal, Self, cast
 from urllib.parse import urlparse
 
 from pydantic import (
+    AliasChoices,
     BaseModel,
     Field,
     SecretStr,
@@ -191,10 +192,18 @@ class GitHubSettings(BaseSettings):
         env_file_encoding="utf-8",
         env_prefix="GITHUB_",
         extra="ignore",
+        populate_by_name=True,
         str_strip_whitespace=True,
     )
 
-    repository: str | None = Field(default=None, min_length=1)
+    repository: str | None = Field(
+        default=None,
+        min_length=1,
+        validation_alias=AliasChoices(
+            "GITHUB_REPOSITORY",
+            "SOURCE_CONTROL_REPOSITORY",
+        ),
+    )
     token: SecretStr | None = Field(default=None, min_length=1)
     api_base_url: str = Field(default="https://api.github.com", min_length=1)
     default_branch: str | None = Field(default=None, min_length=1)
@@ -288,7 +297,8 @@ class Settings(BaseModel):
         if self.source_control.provider == "github":
             if self.github.repository is None:
                 raise ValueError(
-                    "Set GITHUB_REPOSITORY when SOURCE_CONTROL_PROVIDER=github."
+                    "Set GITHUB_REPOSITORY or SOURCE_CONTROL_REPOSITORY when "
+                    "SOURCE_CONTROL_PROVIDER=github."
                 )
             if self.github.token is None:
                 raise ValueError(

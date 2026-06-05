@@ -93,6 +93,19 @@ class SettingsValidationTest(unittest.TestCase):
 
         self.assertEqual(settings.repository, "acme/widget")
 
+    def test_github_settings_accept_source_control_repository_alias(self) -> None:
+        with patch.dict(
+            os.environ,
+            {
+                "SOURCE_CONTROL_REPOSITORY": "https://github.com/acme/widget.git",
+                "GITHUB_TOKEN": "github-token",
+            },
+            clear=True,
+        ):
+            settings = GitHubSettings(_env_file=None)
+
+        self.assertEqual(settings.repository, "acme/widget")
+
     def test_github_settings_reject_invalid_repository_at_initialization(self) -> None:
         with self.assertRaisesRegex(ValidationError, "owner/repo"):
             build_settings_model(

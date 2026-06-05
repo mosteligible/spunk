@@ -47,7 +47,10 @@ def build_remediation_prompt(
             "confidence": "number from 0 to 1",
             "recommended_code_or_config_fix": "human-readable fix",
             "rollback_risk": "low, medium, or high",
-            "validation_spl": "Splunk SPL that validates the fix",
+            "validation_spl": (
+                "Splunk SPL that returns rows only when incident symptoms still "
+                "persist; zero rows means validation passed"
+            ),
             "target_file_path": "repository-relative file path",
             "recommended_patch": {
                 "strategy": "replace_text",
@@ -61,6 +64,8 @@ def build_remediation_prompt(
             "Return only JSON.",
             "Use recommended_patch=null when an exact safe patch is not possible.",
             "For replace_text, find must be copied exactly from the source excerpt.",
+            "Validation SPL must be read-only and must not use output, delete, "
+            "alert, script, collect, map, or other mutating commands.",
             "Do not propose broad rewrites or unrelated files.",
         ],
         "safety_threshold": remediation_settings.min_confidence,

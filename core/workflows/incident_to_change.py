@@ -5,8 +5,10 @@ from core.models import (
     AIIncidentAnalysis,
     IncidentPayload,
     RemediationProposal,
+    SearchResponse,
     SourceFileChange,
     SourceFileContext,
+    ValidationResult,
     WorkflowResult,
 )
 from core.remediation import (
@@ -19,9 +21,29 @@ from core.tools.splunk_ai_toolkit import SplunkAIToolkit
 from core.tools.splunk_client import SplunkClient
 from utils import (
     find_failing_file_path,
+    find_disallowed_spl_command,
     normalize_repository_file_path,
     splunk_search_value,
+    stable_identifier,
     truncate_text,
+)
+
+STABLE_CORRELATION_FIELDS = (
+    "index",
+    "service",
+    "host",
+    "source",
+    "sourcetype",
+    "environment",
+    "namespace",
+    "pod",
+    "container",
+    "deployment_id",
+    "release",
+    "version",
+    "build_id",
+    "alert_name",
+    "rule_name",
 )
 
 
@@ -48,12 +70,15 @@ class IncidentToChangeWorkflow:
         latest_time: str | None = None,
     ) -> WorkflowResult:
         service_name = service or incident.field_value("service")
-        evidence_query = build_evidence_search(incident, service=service_name)
-        evidence_response = self.splunk.run_search(
-            evidence_query,
+        fallback_evidence_query = build_evidence_search(incident, service=service_name)
+        evidence_response = fetch_incident_evidence(
+            splunk=self.splunk,
+            incident=incident,
+            fallback_query=fallback_evidence_query,
             earliest_time=earliest_time,
             latest_time=latest_time,
         )
+        evidence_query = evidence_response.query
         target_file_path = find_failing_file_path(
             incident.result,
             evidence_response.results,
@@ -107,17 +132,29 @@ class IncidentToChangeWorkflow:
             target_file=target_file,
             remediation_settings=self.remediation_settings,
         )
+        correlation_id = build_incident_correlation_id(
+            incident=incident,
+            target_file_path=target_file_path,
+        )
+        validation = execute_validation_search(
+            splunk=self.splunk,
+            validation_spl=ai_analysis.validation_spl,
+            earliest_time=earliest_time,
+            latest_time=latest_time,
+        )
 
         proposal = build_remediation_proposal(
             incident=incident,
             evidence=evidence_response.results,
             ai_summary=ai_summary,
             ai_analysis=ai_analysis,
+            correlation_id=correlation_id,
             target_file_path=target_file_path,
             target_file=target_file,
             recent_changes=recent_changes,
             file_changes=file_changes,
             safety_notes=safety_notes,
+            validation=validation,
         )
         change_request = self.source_control.open_change_request(proposal)
 
@@ -129,7 +166,108 @@ class IncidentToChangeWorkflow:
             ai_summary=ai_summary,
             proposal=proposal,
             change_request=change_request,
+            validation=validation,
         )
+
+
+def fetch_incident_evidence(
+    *,
+    splunk: SplunkClient,
+    incident: IncidentPayload,
+    fallback_query: str,
+    earliest_time: str | None = None,
+    latest_time: str | None = None,
+) -> SearchResponse:
+    if incident.sid:
+        try:
+            return splunk.get_results_for_sid(incident.sid)
+        except Exception as exc:
+            fallback_response = splunk.run_search(
+                fallback_query,
+                earliest_time=earliest_time,
+                latest_time=latest_time,
+            )
+            return SearchResponse(
+                query=fallback_response.query,
+                results=fallback_response.results,
+                messages=[
+                    f"Failed to load Splunk job SID {incident.sid}: {exc}",
+                    *fallback_response.messages,
+                ],
+                sid=fallback_response.sid,
+            )
+
+    return splunk.run_search(
+        fallback_query,
+        earliest_time=earliest_time,
+        latest_time=latest_time,
+    )
+
+
+def build_incident_correlation_id(
+    *,
+    incident: IncidentPayload,
+    target_file_path: str | None,
+) -> str:
+    stable_result_fields = {
+        field_name: incident.result[field_name]
+        for field_name in STABLE_CORRELATION_FIELDS
+        if field_name in incident.result
+    }
+    return stable_identifier(
+        {
+            "sid": incident.sid,
+            "search_name": incident.search_name,
+            "results_link": None if incident.sid else incident.results_link,
+            "target_file_path": target_file_path,
+            "stable_result": stable_result_fields,
+        }
+    )
+
+
+def execute_validation_search(
+    *,
+    splunk: SplunkClient,
+    validation_spl: str | None,
+    earliest_time: str | None = None,
+    latest_time: str | None = None,
+) -> ValidationResult:
+    query = validation_spl.strip() if validation_spl else ""
+    if not query:
+        return ValidationResult(
+            status="skipped",
+            error="No validation SPL was returned by the AI Toolkit.",
+        )
+
+    disallowed_command = find_disallowed_spl_command(query)
+    if disallowed_command is not None:
+        return ValidationResult(
+            status="blocked",
+            query=query,
+            error=(
+                "Validation SPL was not executed because it uses disallowed "
+                f"command: {disallowed_command}."
+            ),
+        )
+
+    try:
+        response = splunk.run_search(
+            query,
+            earliest_time=earliest_time,
+            latest_time=latest_time,
+        )
+    except Exception as exc:
+        return ValidationResult(status="error", query=query, error=str(exc))
+
+    result_count = len(response.results)
+    return ValidationResult(
+        status="passed" if result_count == 0 else "failed",
+        query=response.query,
+        result_count=result_count,
+        results=response.results,
+        messages=response.messages,
+        sid=response.sid,
+    )
 
 
 def build_evidence_search(
@@ -161,11 +299,13 @@ def build_remediation_proposal(
     evidence: list[dict[str, object]],
     ai_summary: str,
     ai_analysis: AIIncidentAnalysis,
+    correlation_id: str,
     target_file_path: str | None,
     target_file: SourceFileContext | None,
     recent_changes: list[dict[str, str]],
     file_changes: list[SourceFileChange],
     safety_notes: list[str],
+    validation: ValidationResult,
 ) -> RemediationProposal:
     action = "Apply self-healing patch" if file_changes else "Investigate self-healing proposal"
     title = f"{action} for {incident.search_name or 'Splunk alert'}"
@@ -203,6 +343,7 @@ def build_remediation_proposal(
     file_change_lines = [f"- {change.path}" for change in file_changes] or [
         "- No direct file patch was generated; this PR will contain an investigation note."
     ]
+    validation_lines = format_validation_result(validation)
 
     source_excerpt = ""
     if target_file is not None and target_file.content:
@@ -222,6 +363,8 @@ def build_remediation_proposal(
         "\n".join(analysis_lines),
         "## Validation SPL",
         ai_analysis.validation_spl or "No validation SPL returned.",
+        "## Validation Execution",
+        "\n".join(validation_lines),
         "## Patch Safety",
         "\n".join(safety_lines),
         "## Proposed File Changes",
@@ -257,6 +400,7 @@ def build_remediation_proposal(
         incident=incident,
         evidence=evidence,
         ai_summary=ai_summary,
+        correlation_id=correlation_id,
         target_file_path=target_file_path,
         target_file=target_file,
         recent_changes=recent_changes,
@@ -264,3 +408,22 @@ def build_remediation_proposal(
         ai_analysis=ai_analysis,
         safety_notes=safety_notes,
     )
+
+
+def format_validation_result(validation: ValidationResult) -> list[str]:
+    lines = [
+        f"- Status: {validation.status}",
+        f"- Result count: {validation.result_count}",
+    ]
+    if validation.sid:
+        lines.append(f"- SID: {validation.sid}")
+    if validation.error:
+        lines.append(f"- Error: {validation.error}")
+    if validation.query:
+        lines.append(f"- Query: `{validation.query}`")
+    if validation.results:
+        lines.append(
+            "- Sample: "
+            f"{truncate_text(str(validation.results[:5]), max_chars=1000)}"
+        )
+    return lines

@@ -3,8 +3,9 @@
 Scaffold for a Splunk-powered self-healing agent. The current MVP path is:
 
 ```text
-Splunk alert -> FastAPI webhook -> Splunk SDK evidence search -> GitHub context
-  -> Splunk AI Toolkit ai command -> guarded GitHub patch PR -> Splunk writeback
+Splunk alert -> FastAPI webhook -> Splunk SID results or evidence search
+  -> GitHub context -> Splunk AI Toolkit ai command -> guarded validation SPL
+  -> guarded GitHub patch PR -> Splunk writeback
 ```
 
 The source-control layer supports a placeholder mode and a GitHub-backed mode.
@@ -14,6 +15,11 @@ fields such as `file_path`, `path`, `source_file`, `config_file`, or
 AI Toolkit for a structured remediation response, creates a branch, pushes a
 safe patch when one passes guardrails, and opens a PR. If a safe patch cannot
 be created, it opens an investigation PR instead.
+
+When the Splunk webhook includes `sid`, the workflow first loads the exact saved
+search job results through Splunk instead of rebuilding evidence from a broad
+search. If that job is unavailable, the workflow falls back to a scoped evidence
+search.
 
 ## Splunk Prerequisites
 
@@ -66,6 +72,7 @@ SPLUNK_AI_MODEL=gpt-4o-mini
 # Optional. Keep placeholder mode unless you want real GitHub PRs.
 SOURCE_CONTROL_PROVIDER=github
 GITHUB_REPOSITORY=owner/repo
+# SOURCE_CONTROL_REPOSITORY=owner/repo is accepted as a compatibility alias.
 GITHUB_TOKEN=...
 GITHUB_DEFAULT_BRANCH=main
 GITHUB_BRANCH_PREFIX=self-healing
@@ -109,6 +116,12 @@ The workflow only creates a direct patch when all of these are true:
 Otherwise, the GitHub client opens an investigation PR with the Splunk evidence,
 AI analysis, safety notes, validation SPL, and recent source-control context.
 
+The AI validation SPL is executed only when it passes a read-only command check.
+The prompt contract asks the AI Toolkit to return validation SPL that emits rows
+only when incident symptoms still persist. That makes validation status
+interpretable: zero rows is `passed`; one or more rows is `failed`; disallowed
+SPL is `blocked`; Splunk execution errors are `error`.
+
 ## Try The Scaffold
 
 Run a tiny AI Toolkit smoke test:
@@ -129,6 +142,11 @@ Run the workflow from a Splunk alert webhook payload saved to disk:
 uv run python main.py webhook --payload payload.json
 ```
 
+With `SOURCE_CONTROL_PROVIDER=github`, that command is also the live end-to-end
+smoke path for the configured Splunk and GitHub environment. Use a test
+repository or `GITHUB_PULL_REQUEST_DRAFT=true` for demo runs because a successful
+smoke can open a real PR.
+
 Run the FastAPI webhook receiver:
 
 ```bash
@@ -146,8 +164,16 @@ workflow, writes the investigation result back into Splunk as JSON, and returns
 the workflow result to the caller.
 
 The Splunk writeback event includes top-level fields for `change_request_url`,
-`change_request_status`, `confidence`, `validation_spl`, and `safety_notes`, plus
-the full workflow result.
+`change_request_status`, `confidence`, `validation_spl`, `validation_status`,
+`validation_result_count`, `validation_error`, and `safety_notes`, plus the full
+workflow result. If writeback fails after the workflow completes, the endpoint
+still returns `status=processed` with `writeback=failed` to avoid retrying a
+webhook that already opened a GitHub PR.
+
+GitHub PR creation is idempotent for repeated webhook deliveries with the same
+Splunk incident identity and stable fields. The workflow derives a stable
+correlation ID, uses it in the branch name, and returns an existing open PR
+instead of opening duplicates.
 
 ## Module Map
 
